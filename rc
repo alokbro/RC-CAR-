@@ -1,0 +1,171 @@
+#include <SPI.h>
+#include <nRF24L01.h>
+#include <RF24.h>
+
+// ------------ NRF24 ------------
+#define CE_PIN 9
+#define CSN_PIN 10
+RF24 radio(CE_PIN, CSN_PIN);
+const byte address[6] = "00001";
+
+// ------------ Data ------------
+struct JoystickData { int x; int y; } data;
+const int center = 512;
+const int deadzone = 100;  // ignore jitter
+
+// ------------ L298N Motor Pins ------------
+const int ENA = 5, IN1 = 2, IN2 = 3;
+const int ENB = 6, IN3 = 4, IN4 = 7;
+
+// ------------ Buzzer ------------
+#define BUZZER_PIN 8
+bool firstPacketReceived = false;
+
+// ------------ Motor Calibration ------------
+float motorA_factor = 1.0, motorB_factor = 0.95;
+const float driftAdjust = 0.005;
+
+// ------------ Failsafe ------------
+unsigned long lastReceivedTime = 0;
+const unsigned long timeout = 200;  // ms
+
+// ------------ Smooth speed variables ------------
+int currentSpeedA = 0;
+int currentSpeedB = 0;
+const int maxSpeed = 180;   // 0-255
+const int rampStep = 5;     // speed change per loop
+
+// ------------ Function Prototypes ------------
+void moveForward(int speedA, int speedB);
+void moveBackward(int speedA, int speedB);
+void stopMotors();
+void controlCar(int x, int y);
+void startupBeep();
+void failsafeBeep();
+
+void setup() {
+  Serial.begin(9600);
+
+  pinMode(ENA, OUTPUT); pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(ENB, OUTPUT); pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+
+  radio.begin();
+  radio.openReadingPipe(0, address);
+  radio.setPALevel(RF24_PA_MAX);
+  radio.setDataRate(RF24_1MBPS);
+  radio.setRetries(3, 5);
+  radio.startListening();
+
+  Serial.println("🚗 Receiver Ready...");
+}
+
+void loop() {
+  // ---- Manual mode: read radio + drive ----
+  if (radio.available()) {
+    radio.read(&data, sizeof(data));
+    lastReceivedTime = millis();
+
+    // >>> First packet buzzer <<<
+    if (!firstPacketReceived) {
+      firstPacketReceived = true;
+      startupBeep();
+    }
+
+    controlCar(data.x, data.y);
+  }
+
+  // ---- Failsafe: stop if no fresh packets ----
+  if (millis() - lastReceivedTime > timeout) {
+    stopMotors();
+    currentSpeedA = 0;
+    currentSpeedB = 0;
+    if (firstPacketReceived) failsafeBeep();
+  }
+
+  delay(5);
+}
+
+// ------------ Smooth Car Control ------------
+void controlCar(int x, int y) {
+  int targetSpeedA = 0;
+  int targetSpeedB = 0;
+
+  // ---- Forward / Backward mapping ----
+  if (y < center - deadzone) {
+    targetSpeedA = map(y, center - deadzone, 0, 0, maxSpeed);
+    targetSpeedB = map(y, center - deadzone, 0, 0, maxSpeed);
+  } 
+  else if (y > center + deadzone) {
+    targetSpeedA = map(y, center + deadzone, 1023, 0, maxSpeed);
+    targetSpeedB = map(y, center + deadzone, 1023, 0, maxSpeed);
+  }
+
+  // ---- Gradual ramping ----
+  if (currentSpeedA < targetSpeedA) currentSpeedA += rampStep;
+  else if (currentSpeedA > targetSpeedA) currentSpeedA -= rampStep;
+
+  if (currentSpeedB < targetSpeedB) currentSpeedB += rampStep;
+  else if (currentSpeedB > targetSpeedB) currentSpeedB -= rampStep;
+
+  // ---- Turning adjustment ----
+  int turnAdjustment = 0;
+  if (x > center + deadzone) {
+    turnAdjustment = map(x, center + deadzone, 1023, 0, maxSpeed);
+    currentSpeedA -= turnAdjustment;
+    currentSpeedB += turnAdjustment;
+  } 
+  else if (x < center - deadzone) {
+    turnAdjustment = map(x, 0, center - deadzone, maxSpeed, 0);
+    currentSpeedA += turnAdjustment;
+    currentSpeedB -= turnAdjustment;
+  }
+
+  // ---- Constrain final speeds ----
+  currentSpeedA = constrain(currentSpeedA, 0, maxSpeed);
+  currentSpeedB = constrain(currentSpeedB, 0, maxSpeed);
+
+  // ---- Apply motor directions based on forward/back ----
+  if (y < center - deadzone) moveForward(currentSpeedA, currentSpeedB);
+  else if (y > center + deadzone) moveBackward(currentSpeedA, currentSpeedB);
+  else stopMotors();  // Stop if in deadzone
+
+  // ---- Gentle drift correction ----
+  if (currentSpeedA > 0 || currentSpeedB > 0) {
+    if (currentSpeedA > currentSpeedB) motorB_factor += driftAdjust;
+    else if (currentSpeedB > currentSpeedA) motorA_factor += driftAdjust;
+    motorA_factor = constrain(motorA_factor, 0.8, 1.2);
+    motorB_factor = constrain(motorB_factor, 0.8, 1.2);
+  }
+}
+
+// ------------ Motor Helpers ------------
+void moveForward(int speedA, int speedB) {
+  digitalWrite(IN1, HIGH); digitalWrite(IN2, LOW);
+  digitalWrite(IN3, HIGH); digitalWrite(IN4, LOW);
+  analogWrite(ENA, speedA);
+  analogWrite(ENB, speedB);
+}
+
+void moveBackward(int speedA, int speedB) {
+  digitalWrite(IN1, LOW);  digitalWrite(IN2, HIGH);
+  digitalWrite(IN3, LOW);  digitalWrite(IN4, HIGH);
+  analogWrite(ENA, speedA);
+  analogWrite(ENB, speedB);
+}
+
+void stopMotors() {
+  analogWrite(ENA, 0);
+  analogWrite(ENB, 0);
+}
+
+// ------------ Beeps ------------
+void startupBeep() {
+  tone(BUZZER_PIN, 1000, 180); delay(240);
+  tone(BUZZER_PIN, 1500, 120); delay(180);
+}
+
+void failsafeBeep() {
+  tone(BUZZER_PIN, 600, 300);
+  delay(600);
+}
